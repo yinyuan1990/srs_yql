@@ -430,13 +430,15 @@ final class CustomAVCaptureVideoCapturer: RTCVideoCapturer {
     }
 
     /// 黑屏模式中间的小灯泡：闪光灯常亮当手电筒（只有带闪光灯的后置摄像头支持）。返回操作后是否亮着
+    /// level = 亮度 0~1（后台「手电筒亮度」/100），系统要求大于 0
     @discardableResult
-    func setTorch(_ on: Bool) -> Bool {
+    func setTorch(_ on: Bool, level: Float = 1.0) -> Bool {
         guard let device = currentDevice, device.hasTorch, device.isTorchAvailable else { return false }
+        if on && level <= 0 { return false }
         do {
             try device.lockForConfiguration()
             if on {
-                try device.setTorchModeOn(level: AVCaptureDevice.maxAvailableTorchLevel)
+                try device.setTorchModeOn(level: min(level, AVCaptureDevice.maxAvailableTorchLevel))
             } else {
                 device.torchMode = .off
             }

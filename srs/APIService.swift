@@ -457,6 +457,11 @@ class APIService {
             // ⭐ §77 解析 videoLadder（5 档分辨率/帧率/码率）→ 落盘 UserDefaults，下次算档位生效。
             //   字段缺省（后端没配/老后端）传 nil，Store 会清掉本地覆盖回内置默认值。
             LadderConfigStore.shared.update(fromLoginJSON: rawLoginJson?["videoLadder"] as? [String: Any])
+            // 黑屏小灯泡（后台 App配置）：灯泡灰度 / 手电筒开关 / 手电筒亮度，老后端没下发 = 80 / 开 / 100
+            let bulb = rawLoginJson?["blackoutBulb"] as? [String: Any]
+            UserDefaults.standard.set((bulb?["bulbOpacity"] as? NSNumber)?.intValue ?? 80, forKey: "blackout_bulb_opacity")
+            UserDefaults.standard.set((bulb?["torchEnabled"] as? Bool) ?? true, forKey: "blackout_torch_enabled")
+            UserDefaults.standard.set((bulb?["torchLevel"] as? NSNumber)?.intValue ?? 100, forKey: "blackout_torch_level")
             // SRT直推：推流节点 + 编码参数（缺省 = 默认节点 118.178.33.144:8890 + 内置参数）；
             //   srtFull/srtPoints 只透传给 PC（1920 以上档要 SRT全码），iOS 不拿它拦推流
             SrtDirectParams.saveServer(rawLoginJson?["srtServer"])

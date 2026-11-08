@@ -702,6 +702,23 @@ struct ContentView: View {
         restoreFromBlackout()
     }
 
+    /// 灯泡灰度（后台 App配置，登录时落盘，0~100，默认 80）
+    private var bulbOpacity: Double {
+        Double(UserDefaults.standard.object(forKey: "blackout_bulb_opacity") as? Int ?? 80) / 100
+    }
+
+    /// 点一下灯泡：开 / 关手电筒。后台关了手电筒或亮度为 0 时点了不亮
+    private func toggleTorch() {
+        if torchOn {
+            torchOn = rtc.capturer?.setTorch(false) ?? false
+            return
+        }
+        let enabled = UserDefaults.standard.object(forKey: "blackout_torch_enabled") as? Bool ?? true
+        let level = UserDefaults.standard.object(forKey: "blackout_torch_level") as? Int ?? 100
+        guard enabled, level > 0 else { return }
+        torchOn = rtc.capturer?.setTorch(true, level: Float(level) / 100) ?? false
+    }
+
     /// 离开黑屏：关手电筒、恢复亮度
     private func restoreFromBlackout() {
         if torchOn { rtc.capturer?.setTorch(false); torchOn = false }
@@ -1020,16 +1037,16 @@ struct ContentView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            // 黑幕层：中间一个灰色 80% 小灯泡，点一下开 / 关手电筒，连点两下亮屏（黑幕本身不吃触摸，滑动亮屏照旧）
+            // 黑幕层：中间一个灰色小灯泡（灰度后台可调，默认 80%），点一下开 / 关手电筒，连点两下亮屏（黑幕本身不吃触摸，滑动亮屏照旧）
             if isBlackout {
                 Color.black.ignoresSafeArea().allowsHitTesting(false)
                 Image(systemName: torchOn ? "lightbulb.fill" : "lightbulb")
                     .font(.system(size: 28))
-                    .foregroundColor(Color.gray.opacity(0.8))
+                    .foregroundColor(Color.gray.opacity(bulbOpacity))
                     .frame(width: 64, height: 64)
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) { exitBlackout() }
-                    .onTapGesture(count: 1) { torchOn = rtc.capturer?.setTorch(!torchOn) ?? false }
+                    .onTapGesture(count: 1) { toggleTorch() }
             }
             
         }
