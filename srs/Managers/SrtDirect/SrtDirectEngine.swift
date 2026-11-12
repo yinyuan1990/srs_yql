@@ -403,7 +403,7 @@ final class SrtDirectEngine {
         var peakMsg: String?
         if let enc, let r, let s {
             let connected = s.connected
-            if let res = peak.tick(encKbps: encKbps, sndBufMs: s.sndBufMs, connected: connected) {
+            if let res = peak.tick(encKbps: encKbps, sndBufMs: s.sndBufMs, rttMs: Int(s.rttMs), connected: connected) {
                 switch res.step {
                 case .qp(let from, let to)?:
                     qpBoost = to == r.plan.qpPMax ? nil : to
@@ -479,6 +479,11 @@ final class SrtDirectEngine {
 /// - 拥塞保护：上面两样到底后发送缓冲仍持续超标（上行真不够）→ QP 上限一步放到 jamQp，码率再降到最低 jamRateMin%。
 ///   上行被视频挤满时 WebSocket 心跳/指令也过不去（PC 显示码率 0、调不了参数），拥塞久了 SRT 也会断。
 /// - 平稳：实际码率 ≤ 80% 峰值且发送缓冲 < 15% latency，连续 recoverSec 秒 → 撤销最近一步。
+/// - 11-12：上面说的「发送缓冲」先扣掉 RTT 基线再比（peakCtrl.rttComp，缺省开）。libsrt 的 msSndBuf 是「还没被对端
+///   确认的数据时长」，上行再空也有 0.7~0.9 个 RTT，和码率无关；原来直接拿它和 latency 比，延迟 120ms 的档位
+///   （超低网 / 高清 / 超高帧）门槛是 54 / 18ms，RTT 过 55~60ms 的手机开推十几秒就被压到 20% 且永远回不来
+///   （hyn112233：RTT 65~73ms，目标 2200 实际 430；近 3 天 RTT ≥55ms 的 iOS 账号 29 个里 25 个一半以上时间被压）。
+///   基线 = 本次连接见过的最小 RTT（断线重学）：真拥塞时 RTT 自己也会涨到几秒，用当前 RTT 会把拥塞一起扣掉。
 final class SdPeakController {
     static let jamQp = 45
     static let jamRateMin = 20
@@ -499,6 +504,8 @@ final class SdPeakController {
     private var steps: [Step] = []
     private var overSec = 0
     private var calmSec = 0
+    /// RTT 基线 = 本次连接见过的最小 RTT（ms，0 = 还没读到）；断线清零，换编码器 / 换参数不清（网络没变）
+    private var rttBase = 0
 
     /// 当前 QP 上限（含控制器抬高量）
     private(set) var curPMax = 0
@@ -520,17 +527,28 @@ final class SdPeakController {
         ratePct = 100
     }
 
-    func tick(encKbps: Int, sndBufMs: Int, connected: Bool) -> Result? {
+    func tick(encKbps: Int, sndBufMs: Int, rttMs: Int, connected: Bool) -> Result? {
         guard let p = plan else { return nil }
+        // RTT 基线：只取最小值（拥塞时 RTT 会涨，不能跟着涨）；断线后下一条连接重新学
+        if !connected {
+            rttBase = 0
+        } else if rttMs > 0 {
+            rttBase = rttBase == 0 ? rttMs : min(rttBase, rttMs)
+        }
         if !p.peakEnable || !connected {
             overSec = 0; calmSec = 0
             return nil
         }
+        // 发送缓冲里天生就有约一个 RTT 的「已发出、等确认」的数据，扣掉基线后才是真正堆住的（基线不超过 latency）
+        let base = p.peakRttComp ? min(rttBase, p.latencyMs) : 0
+        let bufExcess = max(0, sndBufMs - base)
+        let calmPct = min(p.peakBufCalmPct, p.peakBufOverPct)
         // 低延迟码控（qpRuntime=false）由编码器自己守码率，VBR 均值又放开到峰值附近：
         //   再拿「实际 > 峰值」判超标会贴着峰值来回压，只按发送缓冲（上行不够）判
         let peakOver = qpRuntime && p.peakKbps > 0 && encKbps > p.peakKbps
-        let bufOver = sndBufMs > p.latencyMs * 45 / 100
-        let calm = (!qpRuntime || p.peakKbps <= 0 || encKbps <= p.peakKbps * 8 / 10) && sndBufMs < p.latencyMs * 15 / 100
+        let bufOver = bufExcess > p.latencyMs * p.peakBufOverPct / 100
+        let calm = (!qpRuntime || p.peakKbps <= 0 || encKbps <= p.peakKbps * 8 / 10) && bufExcess < p.latencyMs * calmPct / 100
+        let bufDesc = "发送缓冲\(sndBufMs)ms" + (base > 0 ? "(扣RTT基线\(base)ms后\(bufExcess)ms)" : "")
         if peakOver || bufOver {
             overSec += 1; calmSec = 0
         } else if calm {
@@ -540,7 +558,7 @@ final class SdPeakController {
         }
         var why = ""
         if peakOver { why += "实际\(encKbps)kbps>峰值\(p.peakKbps)" }
-        if bufOver { why += (why.isEmpty ? "" : " ") + "发送缓冲\(sndBufMs)ms>45%延迟" }
+        if bufOver { why += (why.isEmpty ? "" : " ") + bufDesc + ">\(p.peakBufOverPct)%延迟" }
         if overSec >= p.holdSec {
             overSec = 0
             let jamQp = max(Self.jamQp, p.qpCeil)
@@ -573,7 +591,7 @@ final class SdPeakController {
             case .rate(let fromPct, let toPct): back = .rate(fromPct: toPct, toPct: fromPct)
             }
             apply(back)
-            return Result(step: back, raised: false, reason: "平稳\(p.recoverSec)s（实际\(encKbps)kbps 发送缓冲\(sndBufMs)ms）")
+            return Result(step: back, raised: false, reason: "平稳\(p.recoverSec)s（实际\(encKbps)kbps \(bufDesc)）")
         }
         return nil
     }

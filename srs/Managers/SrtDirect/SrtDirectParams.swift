@@ -8,7 +8,10 @@
 //  结构：
 //  { presets: { low|standard|high|ultra|p4k|srt2k|srt4k: {width,height,fps,bitrateKbps, …可选覆盖任意全局键} },
 //    bitrateMode:1(VBR)/2(CBR), qpIMin, qpIMax, qpPMin, qpPMax, gopSec, latencyMs, maxBwKbps(0=不限),
-//    peakKbps, peakCtrl:{enable,qpStep,qpCeil,holdSec,recoverSec}, disableStabilization,
+//    peakKbps, peakCtrl:{enable,qpStep,qpCeil,holdSec,recoverSec,
+//      rttComp(只有 iOS 认：判发送缓冲前先扣掉 RTT 基线，缺省 true；false = 老逻辑),
+//      bufOverPct(发送缓冲超过延迟的百分之几算超标，缺省 45), bufCalmPct(低于百分之几才算平稳，缺省 15)},
+//    disableStabilization,
 //    iosQpMin(只有 iOS 认：编码器 QP 下限 MinAllowedFrameQP，iOS 16+，缺省 18，0=不设),
 //    iosQpCeil(只有 iOS 认：低延迟码控下保帧时 QP 上限最多抬到多少，缺省 42),
 //    iosMinFpsPct(只有 iOS 认：低延迟码控至少保住多少 % 的帧，低于它就抬 QP 上限，缺省 80) }
@@ -70,6 +73,13 @@ enum SrtDirectParams {
         let qpCeil: Int
         let holdSec: Int
         let recoverSec: Int
+        /// 峰值控制判发送缓冲前先扣掉 RTT 基线（本次连接见过的最小 RTT）。libsrt 的发送缓冲 = 还没被对端确认的数据时长，
+        /// 上行再空也有 0.7~0.9 个 RTT；不扣的话延迟 120ms 的档位 RTT 过 55~60ms 就一直算超标、码率被压到 20% 回不来
+        /// （hyn112233 11-12）。false = 老逻辑（不扣）
+        let peakRttComp: Bool
+        /// 发送缓冲（扣基线后）超过延迟的百分之几算超标 / 低于百分之几才算平稳
+        let peakBufOverPct: Int
+        let peakBufCalmPct: Int
         let disableStabilization: Bool
         let iosQpMin: Int
         let iosQpCeil: Int
@@ -78,12 +88,18 @@ enum SrtDirectParams {
         let iosLowLatency: Bool
 
         func describe() -> String {
-            "\(profile) \(width)x\(height)@\(fps) \(bitrateKbps)kbps \(bitrateMode == 2 ? "CBR" : "VBR")" +
+            let peakDesc: String
+            if peakEnable {
+                peakDesc = "开(步长\(qpStep) 封顶\(qpCeil) 持续\(holdSec)s 回落\(recoverSec)s" + (peakRttComp ? " 扣RTT" : "") + ")"
+            } else {
+                peakDesc = "关"
+            }
+            return "\(profile) \(width)x\(height)@\(fps) \(bitrateKbps)kbps \(bitrateMode == 2 ? "CBR" : "VBR")" +
             (iosLowLatency ? "" : " 普通码控") +
             " QP I\(qpIMin)~\(qpIMax) P\(qpPMin)~\(qpPMax) iOS下限\(iosQpMin > 0 ? "\(iosQpMin)" : "不设")" +
             " 保帧\(iosMinFpsPct)%(QP最多抬到\(iosQpCeil)) GOP\(gopSec)s 延迟\(latencyMs)ms" +
             " 限速\(maxBwKbps > 0 ? "\(maxBwKbps)kbps" : "不限") 峰值\(peakKbps)kbps" +
-            " 峰值控制\(peakEnable ? "开(步长\(qpStep) 封顶\(qpCeil) 持续\(holdSec)s 回落\(recoverSec)s)" : "关")" +
+            " 峰值控制\(peakDesc)" +
             " 关防抖=\(disableStabilization)"
         }
     }
@@ -224,6 +240,9 @@ enum SrtDirectParams {
             qpCeil: clamp(num(pc, "qpCeil") ?? 38, 0, 51),
             holdSec: clamp(num(pc, "holdSec") ?? 2, 1, 30),
             recoverSec: clamp(num(pc, "recoverSec") ?? 5, 1, 120),
+            peakRttComp: boolVal(pc, "rttComp") ?? true,
+            peakBufOverPct: clamp(num(pc, "bufOverPct") ?? 45, 10, 300),
+            peakBufCalmPct: clamp(num(pc, "bufCalmPct") ?? 15, 1, 100),
             disableStabilization: bool("disableStabilization", true),
             iosQpMin: clamp(int("iosQpMin", 18), 0, 51),
             iosQpCeil: clamp(int("iosQpCeil", 42), clamp(int("qpPMax", 33), qpPMin, 51), 51),
