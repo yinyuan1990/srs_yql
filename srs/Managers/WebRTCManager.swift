@@ -1224,7 +1224,23 @@ final class WebRTCManager: NSObject, ObservableObject {
         // ⭐ minKbps 约为 max 的 60%，码率可向下波动
         // 🔥 2026-07-02: high 档码率上调 5500→7000（min 60%）。原与 ultra(1280x720) 同区间 3300-5500，
         //   但 high 像素多 68%（1440x1080≈1.55M vs 0.92M px），同码率必然先糊先卡（编码器 underbitrate）。
-        let highPreset     = LadderPreset(width: cfgHigh.w > 0 ? cfgHigh.w : 1440, height: cfgHigh.h > 0 ? cfgHigh.h : 1080, fps: fpsOf(cfgHigh, 60), maxKbps: cfgHigh.maxKbps, minKbps: cfgHigh.minKbps, maxPushFps: 60, scaleDown: 1.0)
+        // ⭐ 12-11 修「超清比高清糊」：iPhone 上 1440×1080 这个尺寸只有合并像素（Binned）的采集格式，细节比别的档少
+        //   （5-28 之前各档统一采 1920×1440 再缩小，没有这个问题；5-28 改成按档位尺寸直接采之后才有）。
+        //   这个尺寸全是合并像素时：改采同比例、更大、不合并像素、视野不变的格式，再用 scaleDown 等比缩回档位尺寸；
+        //   找不到合适的就照旧直接采。只管省流（SRS / P2P）；SRT直推的采集格式在 srtDirectFormat 里挑。
+        //   后台把超清改成别的尺寸时不走这条（getCaptureResolutionForProfile 的超清采集尺寸是按 1440×1080 写的）。
+        let highW = cfgHigh.w > 0 ? cfgHigh.w : 1440
+        let highH = cfgHigh.h > 0 ? cfgHigh.h : 1080
+        if !srtDirectMode && highW == 1440 && highH == 1080 {
+            srsHighCapture = srsNonBinnedCaptureSize(for: device, width: highW, height: highH, fps: fpsOf(cfgHigh, 60))
+        } else {
+            srsHighCapture = nil
+        }
+        let highScale: Double = srsHighCapture.map { Double($0.w) / Double(highW) } ?? 1.0
+        if let c = srsHighCapture {
+            print("📐 超清(high) \(highW)x\(highH) 在这颗摄像头上只有合并像素的格式 → 改采 \(c.w)x\(c.h)（不合并像素），scaleDown=\(highScale) 缩回 \(highW)x\(highH)")
+        }
+        let highPreset     = LadderPreset(width: highW, height: highH, fps: fpsOf(cfgHigh, 60), maxKbps: cfgHigh.maxKbps, minKbps: cfgHigh.minKbps, maxPushFps: 60, scaleDown: highScale)
         let standardPreset = LadderPreset(width: cfgStd.w > 0 ? cfgStd.w : 1024, height: cfgStd.h > 0 ? cfgStd.h : 768, fps: fpsOf(cfgStd, 60), maxKbps: cfgStd.maxKbps, minKbps: cfgStd.minKbps, maxPushFps: 60, scaleDown: 1.0)
         let lowPreset      = LadderPreset(width: cfgLow.w > 0 ? cfgLow.w : 640, height: cfgLow.h > 0 ? cfgLow.h : 480, fps: fpsOf(cfgLow, 60), maxKbps: cfgLow.maxKbps, minKbps: cfgLow.minKbps, maxPushFps: 60, scaleDown: 1.0)
 
@@ -3304,6 +3320,10 @@ final class WebRTCManager: NSObject, ObservableObject {
     var srtHighResKey: String?
     /// 当前摄像头有没有 1920×1440 格式（SRS p1440 采集用，calculateLadderForDevice 里按设备算）
     var srsP1440Native = true
+    /// 省流（SRS / P2P）超清档实际采集的尺寸：nil = 照档位尺寸 1440×1080 直接采；
+    /// 有值 = 1440×1080 在这颗摄像头上只有合并像素（Binned）的格式，改采这个更大的不合并像素格式，再按档位的 scaleDown 缩回去。
+    /// calculateLadderForDevice 里按设备算
+    var srsHighCapture: (w: Int, h: Int)?
 
     /// SRS 的 1920×1440 / 2K / 4K 三档（SrsHdLog 只记这三档）
     func isSrsHdProfile(_ p: LadderProfile) -> Bool {
@@ -5626,6 +5646,10 @@ final class WebRTCManager: NSObject, ObservableObject {
         let scaleDown   = preset?.scaleDown ?? 1.0
         let outputWidth  = preset?.width  ?? Int(dims.width)
         let outputHeight = preset?.height ?? Int(dims.height)
+        // 交给 WebRTC 视频源的尺寸：档位带 scaleDown（采集比输出大，由编码器的 scaleResolutionDownBy 缩）时
+        // 要按采集尺寸给，不然视频源先缩一次、编码器再缩一次，输出就小了；scaleDown=1 的档位和原来一样按档位尺寸给
+        let adaptWidth   = scaleDown > 1.001 ? Int(dims.width)  : outputWidth
+        let adaptHeight  = scaleDown > 1.001 ? Int(dims.height) : outputHeight
 
         // 4️⃣ 热切换格式（不 stopCapture，保持相机会话连续，避免绿幕）
         // CustomAVCaptureVideoCapturer.startCapture 内部走 beginConfiguration/commitConfiguration
@@ -5645,8 +5669,8 @@ final class WebRTCManager: NSObject, ObservableObject {
             // completion 已由 CustomAVCaptureVideoCapturer 切回主线程执行。
             // 通知 WebRTC 新分辨率 → 编码器立即输出 IDR（比码率微调更直接可靠）。
             self.videoSource?.adaptOutputFormat(
-                toWidth: Int32(outputWidth),
-                height: Int32(outputHeight),
+                toWidth: Int32(adaptWidth),
+                height: Int32(adaptHeight),
                 fps: Int32(useFps)
             )
             self.forceKeyframe()
@@ -5888,8 +5912,8 @@ final class WebRTCManager: NSObject, ObservableObject {
         let binnedOnly = base.filter { matchesBinning($0) && maxFps($0) >= requiredFps }
         let fpsOnly = base.filter { maxFps($0) >= requiredFps }
 
-        let selected: AVCaptureDevice.Format?
-        let reason: String
+        var selected: AVCaptureDevice.Format?
+        var reason: String
         if let fmt = choose(strict) {
             selected = fmt
             reason = "strict"
@@ -5910,6 +5934,21 @@ final class WebRTCManager: NSObject, ObservableObject {
             reason = "best available below 30fps"
         }
 
+        // ⭐ 12-11：选中的是合并像素（Binned，细节少）的格式，而同一批候选里有帧率不比它低、视野不比它小的
+        //   不合并像素格式 → 换成不合并的。视野小的不换（8-16 修过的「后置视野比前置小」不能倒回去）；
+        //   调试页指定了 Binned / NonBinned 时不动。
+        if captureBinningMode == .any, let cur = selected, cur.isVideoBinned {
+            let needFps = min(requiredFps, maxFps(cur))
+            let sharper = base.filter {
+                !$0.isVideoBinned && matchesRange($0) && maxFps($0) >= needFps
+                    && $0.videoFieldOfView >= cur.videoFieldOfView - 0.5
+            }
+            if let fmt = choose(sharper) {
+                selected = fmt
+                reason += " → 换不合并像素"
+            }
+        }
+
         if let selected {
             let dims = CMVideoFormatDescriptionGetDimensions(selected.formatDescription)
             let binned = selected.isVideoBinned ? "Binned" : "NonBinned"
@@ -5923,6 +5962,51 @@ final class WebRTCManager: NSObject, ObservableObject {
             SrsHdLog.line("⚠️ 没选到格式 目标 \(targetWidth)x\(targetHeight)")
         }
         return selected
+    }
+
+    /// 省流（SRS / P2P）用：某个档位尺寸在这颗摄像头上「帧率够的格式全是合并像素（Binned）」时，
+    /// 找一个更大的采集尺寸来代替——宽高比和它一模一样（编码器等比缩回去正好是档位尺寸）、不合并像素、
+    /// 帧率够、视野不比原来小、像素数不超过档位的 4 倍（再大发热没必要）。取其中最小的；没有返回 nil（照旧直接采）。
+    private func srsNonBinnedCaptureSize(for device: AVCaptureDevice, width: Int, height: Int, fps: Int) -> (w: Int, h: Int)? {
+        let formats = CustomAVCaptureVideoCapturer.supportedFormats(for: device)
+        func longShort(_ f: AVCaptureDevice.Format) -> (w: Int, h: Int) {
+            let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+            return (Int(max(d.width, d.height)), Int(min(d.width, d.height)))
+        }
+        func maxFps(_ f: AVCaptureDevice.Format) -> Int {
+            Int(f.videoSupportedFrameRateRanges.map(\.maxFrameRate).max() ?? 0)
+        }
+        func is8bit420(_ f: AVCaptureDevice.Format) -> Bool {
+            let sub = CMFormatDescriptionGetMediaSubType(f.formatDescription)
+            return sub == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                || sub == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        }
+        let targetLong = max(width, height), targetShort = min(width, height)
+        let need = max(30, fps)
+
+        let exact = formats.filter {
+            let s = longShort($0)
+            return s.w == targetLong && s.h == targetShort && maxFps($0) >= need
+        }
+        // 这个尺寸没有帧率够的格式、或者有不合并像素的 → 不用换
+        guard !exact.isEmpty, exact.allSatisfy({ $0.isVideoBinned }) else { return nil }
+        let exactFov = exact.map { $0.videoFieldOfView }.max() ?? 0
+
+        let candidates = formats.filter { f in
+            let s = longShort(f)
+            return !f.isVideoBinned && is8bit420(f) && maxFps(f) >= need
+                && s.w > targetLong && s.h > targetShort
+                && s.w * targetShort == s.h * targetLong
+                && s.w * s.h <= targetLong * targetShort * 4
+                && f.videoFieldOfView >= exactFov - 1.0
+        }
+        guard let best = candidates.min(by: {
+            longShort($0).w * longShort($0).h < longShort($1).w * longShort($1).h
+        }) else {
+            print("📐 \(width)x\(height) 在这颗摄像头上只有合并像素的格式，也没找到合适的不合并像素格式（同比例、≥\(need)fps、视野不小于 \(String(format: "%.1f", exactFov))°），照旧直接采")
+            return nil
+        }
+        return longShort(best)
     }
     
     // ═══════════════════════════════════════════════════════════════════════════
@@ -6102,6 +6186,8 @@ final class WebRTCManager: NSObject, ObservableObject {
             // SRS 推 SRT码档 2K / 4K：采集 4K，WebRTC 输出缩到档位尺寸
             return srtHighResKey != nil ? (3840, 2160, fps) : (1920, 1080, fps)
         case .high:
+            // 1440×1080 只有合并像素格式的摄像头：采更大的不合并像素格式，档位的 scaleDown 缩回 1440×1080（见 calculateLadderForDevice）
+            if let c = srsHighCapture { return (c.w, c.h, fps) }
             return (1440, 1080, fps)   // 直接采集 1440×1080，无缩放
         case .low:
             return (640, 480, fps)     // 直接采集 640×480，无缩放
@@ -7315,15 +7401,34 @@ extension WebRTCManager: SrtDirectEngineHost {
         }
         let pool = sameRatio.isEmpty ? fast : sameRatio
         let covering = pool.filter { size($0).w >= width && size($0).h >= height }
-        let picked = covering.sorted { better($0, $1, smallest: true) }.first
-            ?? pool.sorted { better($0, $1, smallest: false) }.first
+        let smallest = covering.sorted { better($0, $1, smallest: true) }.first
+        var picked = smallest ?? pool.sorted { better($0, $1, smallest: false) }.first
+        // ⭐ 12-11 修「超清比高清糊」：iPhone 上 1440×1080 只有合并像素（Binned）的采集格式，细节比别的档少。
+        //   按「最小的」挑到合并像素格式时，在同一批（同比例、帧率够、不小于目标）里找不合并像素的：
+        //   视野不比它小、像素数不超过目标的 4 倍（再大发热没必要），取最小的；编码器本来就会把大的采集缩到档位尺寸。
+        //   找不到就照旧用合并像素的。调试页指定了 Binned 时不动。
+        var binnedNote = ""
+        if let cur = smallest, cur.isVideoBinned, captureBinningMode != .binned {
+            let maxArea = width * height * 4
+            let sharper = covering.filter {
+                !$0.isVideoBinned && pixelOk($0) && size($0).w * size($0).h <= maxArea
+                    && $0.videoFieldOfView >= cur.videoFieldOfView - 1.0
+            }.sorted { better($0, $1, smallest: true) }.first
+            if let sharper {
+                picked = sharper
+                binnedNote = " 不合并像素（原本会选合并像素的 \(size(cur).w)x\(size(cur).h)，换成不合并的，编码缩到档位尺寸）"
+            } else {
+                binnedNote = " 合并像素（没有合适的不合并像素格式）"
+            }
+        }
         srtCaptureReqWidth = width
         srtCaptureReqHeight = height
         if let picked {
             let s = size(picked)
+            if binnedNote.isEmpty { binnedNote = picked.isVideoBinned ? " 合并像素" : " 不合并像素" }
             SdLog.i("采集格式 目标\(width)x\(height)@\(fps) → \(s.w)x\(s.h) 最高\(maxFps(picked))fps" +
                     "\(covering.isEmpty ? "（相机没有不小于目标的同比例格式，编码按采集等比缩）" : "")" +
-                    " \(device.position == .front ? "前置" : "后置") \(device.deviceType.rawValue)")
+                    " \(device.position == .front ? "前置" : "后置") \(device.deviceType.rawValue)" + binnedNote)
         }
         return picked
     }
